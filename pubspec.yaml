@@ -39,17 +39,7 @@ jobs:
 
       - name: Ensure INTERNET permission in AndroidManifest
         run: |
-          python3 - << 'EOF'
-          path = "android/app/src/main/AndroidManifest.xml"
-          with open(path, "r", encoding="utf-8") as f:
-              text = f.read()
-          perm = '<uses-permission android:name="android.permission.INTERNET"/>'
-          if perm not in text:
-              text = text.replace("<application", perm + "\n    <application", 1)
-              with open(path, "w", encoding="utf-8") as f:
-                  f.write(text)
-          print("INTERNET permission ensured!")
-          EOF
+          python3 -c 'p="android/app/src/main/AndroidManifest.xml"; t=open(p).read(); perm="<uses-permission android:name=\"android.permission.INTERNET\"/>"; open(p,"w").write(t.replace("<application",perm+"\n    <application",1)) if perm not in t else None; print("OK")'
 
       - name: Install dependencies
         run: flutter pub get
