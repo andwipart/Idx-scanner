@@ -1,0 +1,58 @@
+name: Build IDX Scanner APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Ensure main.dart is inside lib/
+        run: |
+          if [ -f "main.dart" ] && [ ! -f "lib/main.dart" ]; then
+            mkdir -p lib
+            mv main.dart lib/main.dart
+          fi
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+          cache: true
+
+      - name: Generate Android project wrapper
+        run: |
+          if [ ! -d "android" ]; then
+            flutter create --org id.idxscanner --project-name idx_stock_scanner --platforms=android .
+          fi
+
+      - name: Ensure INTERNET permission in AndroidManifest
+        run: |
+          MANIFEST="android/app/src/main/AndroidManifest.xml"
+          if ! grep -q "android.permission.INTERNET" "$MANIFEST"; then
+            sed -i 's|<application|<uses-permission android:name="android.permission.INTERNET"/>\n    <application|' "$MANIFEST"
+          fi
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Build Release APK
+        run: flutter build apk --release
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: idx-stock-scanner-apk
+          path: build/app/outputs/flutter-apk/app-release.apk
+          retention-days: 30
