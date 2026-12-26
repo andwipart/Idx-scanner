@@ -63,21 +63,33 @@ class StockScanResult {
   });
 }
 
+class FetchOutcome {
+  final StockScanResult? stock;
+  final String? error;
+
+  const FetchOutcome({this.stock, this.error});
+}
+
 class YahooFinanceService {
   static const Map<String, String> _headers = {
     'User-Agent':
-        'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36',
-    'Accept': 'application/json',
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+    'Accept': 'application/json,text/plain,*/*',
+    'Accept-Language': 'en-US,en;q=0.9',
   };
 
-  static Future<StockScanResult?> fetchStock(String rawTicker) async {
+  static Future<FetchOutcome> fetchStock(String rawTicker) async {
     final clean = rawTicker.trim().toUpperCase().replaceAll('.JK', '');
-    if (clean.isEmpty) return null;
+    if (clean.isEmpty) {
+      return const FetchOutcome(error: 'Kode kosong');
+    }
 
     final hosts = [
       'query1.finance.yahoo.com',
       'query2.finance.yahoo.com',
     ];
+
+    String lastError = 'Tidak ada respon';
 
     for (final host in hosts) {
       final uri = Uri.parse(
@@ -86,19 +98,35 @@ class YahooFinanceService {
       try {
         final response = await http
             .get(uri, headers: _headers)
-            .timeout(const Duration(seconds: 10));
-        if (response.statusCode != 200) continue;
+            .timeout(const Duration(seconds: 12));
+
+        if (response.statusCode != 200) {
+          lastError = 'HTTP ${response.statusCode}';
+          continue;
+        }
 
         final decoded = jsonDecode(response.body) as Map<String, dynamic>;
         final chart = decoded['chart'] as Map<String, dynamic>?;
+        final errObj = chart?['error'];
+        if (errObj != null) {
+          lastError = 'Yahoo: ${errObj.toString()}';
+          continue;
+        }
+
         final results = chart?['result'] as List<dynamic>?;
-        if (results == null || results.isEmpty) continue;
+        if (results == null || results.isEmpty) {
+          lastError = 'Data kosong ($clean.JK)';
+          continue;
+        }
 
         final item = results.first as Map<String, dynamic>;
         final meta = (item['meta'] as Map<String, dynamic>?) ?? {};
         final indicators = (item['indicators'] as Map<String, dynamic>?) ?? {};
         final quoteList = (indicators['quote'] as List<dynamic>?) ?? [];
-        if (quoteList.isEmpty) continue;
+        if (quoteList.isEmpty) {
+          lastError = 'Quote kosong';
+          continue;
+        }
 
         final quote = quoteList.first as Map<String, dynamic>;
         final closes = ((quote['close'] as List<dynamic>?) ?? [])
@@ -118,7 +146,10 @@ class YahooFinanceService {
             .map((e) => e.toDouble())
             .toList();
 
-        if (closes.length < 2) continue;
+        if (closes.length < 2) {
+          lastError = 'Histori kurang (<2 hari)';
+          continue;
+        }
 
         final latestPrice =
             (meta['regularMarketPrice'] as num?)?.toDouble() ?? closes.last;
@@ -160,25 +191,36 @@ class YahooFinanceService {
         final signal =
             _classifySignal(changePct, volRatio, rsi14, latestPrice, sma20);
 
-        return StockScanResult(
-          ticker: clean,
-          price: latestPrice,
-          changePct: changePct,
-          prevClose: prevClose,
-          volume: latestVol,
-          avgVolume10: avgVol10,
-          volumeRatio: volRatio,
-          rsi14: rsi14,
-          sma20: sma20,
-          high1m: high1m,
-          low1m: low1m,
-          signal: signal,
+        return FetchOutcome(
+          stock: StockScanResult(
+            ticker: clean,
+            price: latestPrice,
+            changePct: changePct,
+            prevClose: prevClose,
+            volume: latestVol,
+            avgVolume10: avgVol10,
+            volumeRatio: volRatio,
+            rsi14: rsi14,
+            sma20: sma20,
+            high1m: high1m,
+            low1m: low1m,
+            signal: signal,
+          ),
         );
-      } catch (_) {
+      } catch (e) {
+        final msg = e.toString();
+        if (msg.contains('TimeoutException')) {
+          lastError = 'Timeout';
+        } else if (msg.contains('SocketException')) {
+          lastError = 'Tidak ada koneksi / izin internet';
+        } else {
+          lastError = msg.length > 60 ? '${msg.substring(0, 60)}...' : msg;
+        }
         continue;
       }
     }
-    return null;
+
+    return FetchOutcome(error: lastError);
   }
 
   static double _calculateRsi(List<double> closes, {int period = 14}) {
@@ -240,10 +282,16 @@ class _ScannerHomePageState extends State<ScannerHomePage> {
     'MOMENTUM',
     'OVERBOUGHT'
   ];
+
   String _selectedFilter = 'SEMUA';
   String _searchQuery = '';
   String _sortBy = 'change';
   bool _isLoading = false;
+  bool _hasScannedOnce = false;
+  int _scanRunId = 0;
+  int _scanDone = 0;
+  int _scanTotal = 0;
+  String? _lastErrorSummary;
   DateTime? _lastUpdated;
   List<StockScanResult> _results = [];
 
@@ -254,54 +302,86 @@ class _ScannerHomePageState extends State<ScannerHomePage> {
   }
 
   Future<void> _scanTickers(List<String> tickers, {bool replaceAll = false}) async {
-    if (_isLoading || tickers.isEmpty) return;
-    setState(() => _isLoading = true);
+    if (tickers.isEmpty) return;
+
+    final currentRun = ++_scanRunId;
+    setState(() {
+      _isLoading = true;
+      _scanDone = 0;
+      _scanTotal = tickers.length;
+      if (replaceAll) {
+        _lastErrorSummary = null;
+      }
+    });
 
     final fetched = <StockScanResult>[];
-    final failed = <String>[];
+    final failed = <String, String>{};
 
-    for (int i = 0; i < tickers.length; i += 5) {
-      final batch = tickers.sublist(i, min(i + 5, tickers.length));
-      final batchResults = await Future.wait(
+    // Batch kecil (2 ticker) + jeda 250ms agar tidak terkena rate limit Yahoo Finance
+    for (int i = 0; i < tickers.length; i += 2) {
+      if (!mounted || currentRun != _scanRunId) return;
+
+      final batch = tickers.sublist(i, min(i + 2, tickers.length));
+      final outcomes = await Future.wait(
         batch.map((t) async => MapEntry(t, await YahooFinanceService.fetchStock(t))),
       );
-      for (final entry in batchResults) {
-        if (entry.value != null) {
-          fetched.add(entry.value!);
+
+      if (!mounted || currentRun != _scanRunId) return;
+
+      for (final entry in outcomes) {
+        if (entry.value.stock != null) {
+          fetched.add(entry.value.stock!);
         } else {
-          failed.add(entry.key);
+          failed[entry.key] = entry.value.error ?? 'Error';
         }
+      }
+
+      setState(() {
+        _scanDone = min(i + batch.length, tickers.length);
+        if (replaceAll) {
+          _results = List.from(fetched);
+        } else {
+          final byTicker = {for (final r in _results) r.ticker: r};
+          for (final r in fetched) {
+            byTicker[r.ticker] = r;
+          }
+          _results = byTicker.values.toList();
+        }
+      });
+
+      if (i + 2 < tickers.length) {
+        await Future<void>.delayed(const Duration(milliseconds: 250));
       }
     }
 
-    if (!mounted) return;
+    if (!mounted || currentRun != _scanRunId) return;
+
+    String? errorSummary;
+    if (failed.isNotEmpty) {
+      final sampleReason = failed.values.first;
+      final sampleTickers = failed.keys.take(4).join(', ');
+      final extra = failed.length > 4 ? ' (+${failed.length - 4})' : '';
+      errorSummary = 'Gagal: $sampleTickers$extra — $sampleReason';
+    }
+
     setState(() {
-      if (replaceAll) {
-        _results = fetched;
-      } else {
-        final byTicker = {for (final r in _results) r.ticker: r};
-        for (final r in fetched) {
-          byTicker[r.ticker] = r;
-        }
-        _results = byTicker.values.toList();
-      }
+      _hasScannedOnce = true;
       _lastUpdated = DateTime.now();
+      _lastErrorSummary = errorSummary;
       _isLoading = false;
     });
 
-    if (failed.isNotEmpty) {
-      final preview = failed.take(5).join(', ');
-      final extra = failed.length > 5 ? ' (+${failed.length - 5} lainnya)' : '';
+    if (errorSummary != null) {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text('Gagal scan: $preview$extra. Cek kode atau koneksi.'),
-          duration: const Duration(seconds: 4),
+          content: Text(errorSummary),
+          duration: const Duration(seconds: 5),
         ),
       );
     } else if (!replaceAll && fetched.isNotEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text('${fetched.length} saham berhasil ditambahkan & di-scan!'),
+          content: Text('${fetched.length} saham berhasil di-scan!'),
           duration: const Duration(seconds: 2),
         ),
       );
@@ -309,62 +389,89 @@ class _ScannerHomePageState extends State<ScannerHomePage> {
   }
 
   List<String> _parseTickers(String raw) {
-    final parts = raw
+    return raw
         .toUpperCase()
         .split(RegExp(r'[\s,;]+'))
         .map((e) => e.trim().replaceAll('.JK', ''))
         .where((e) => RegExp(r'^[A-Z0-9]{2,6}$').hasMatch(e))
         .toSet()
         .toList();
-    return parts;
   }
 
   void _showAddTickerDialog() {
     final controller = TextEditingController();
+    bool replaceWatchlist = false;
+
     showDialog<void>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Tambah Kode Saham IDX'),
-        content: TextField(
-          controller: controller,
-          textCapitalization: TextCapitalization.characters,
-          maxLines: 2,
-          decoration: const InputDecoration(
-            hintText: 'Pisahkan dengan koma/spasi\nContoh: BRIS, BUKA, ITMG',
-            border: OutlineInputBorder(),
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) => AlertDialog(
+          title: const Text('Input Kode Saham IDX'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              TextField(
+                controller: controller,
+                textCapitalization: TextCapitalization.characters,
+                maxLines: 3,
+                decoration: const InputDecoration(
+                  hintText: 'Pisahkan dengan koma/spasi\nContoh: BRIS, BUKA, ITMG',
+                  border: OutlineInputBorder(),
+                ),
+              ),
+              const SizedBox(height: 10),
+              CheckboxListTile(
+                contentPadding: EdgeInsets.zero,
+                value: replaceWatchlist,
+                onChanged: (v) => setDialogState(() => replaceWatchlist = v ?? false),
+                title: const Text(
+                  'Ganti seluruh watchlist dengan input ini',
+                  style: TextStyle(fontSize: 13),
+                ),
+                controlAffinity: ListTileControlAffinity.leading,
+              ),
+            ],
           ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('Batal'),
-          ),
-          FilledButton(
-            onPressed: () async {
-              final codes = _parseTickers(controller.text);
-              Navigator.pop(ctx);
-              if (codes.isEmpty) {
-                ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(
-                    content: Text('Masukkan kode saham yang valid (contoh: BRIS, ITMG).'),
-                  ),
-                );
-                return;
-              }
-              setState(() {
-                for (final code in codes.reversed) {
-                  if (!_watchlist.contains(code)) {
-                    _watchlist.insert(0, code);
-                  }
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('Batal'),
+            ),
+            FilledButton(
+              onPressed: () {
+                final codes = _parseTickers(controller.text);
+                Navigator.pop(ctx);
+                if (codes.isEmpty) {
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    const SnackBar(
+                      content: Text('Masukkan kode saham valid (contoh: BRIS, ITMG).'),
+                    ),
+                  );
+                  return;
                 }
-                _selectedFilter = 'SEMUA';
-                _searchQuery = '';
-              });
-              await _scanTickers(codes, replaceAll: false);
-            },
-            child: const Text('Tambah & Scan'),
-          ),
-        ],
+                setState(() {
+                  if (replaceWatchlist) {
+                    _watchlist
+                      ..clear()
+                      ..addAll(codes);
+                    _results = [];
+                  } else {
+                    for (final code in codes.reversed) {
+                      if (!_watchlist.contains(code)) {
+                        _watchlist.insert(0, code);
+                      }
+                    }
+                  }
+                  _selectedFilter = 'SEMUA';
+                  _searchQuery = '';
+                });
+                _scanTickers(codes, replaceAll: replaceWatchlist);
+              },
+              child: const Text('Scan Sekarang'),
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -483,6 +590,66 @@ class _ScannerHomePageState extends State<ScannerHomePage> {
     );
   }
 
+  Widget _buildEmptyState() {
+    if (_isLoading && _results.isEmpty) {
+      return ListView(
+        children: [
+          const SizedBox(height: 90),
+          const Center(child: CircularProgressIndicator()),
+          const SizedBox(height: 16),
+          Center(
+            child: Text(
+              'Memindai $_scanDone/$_scanTotal saham dari Yahoo Finance...',
+              style: const TextStyle(color: Color(0xFF8B949E)),
+            ),
+          ),
+        ],
+      );
+    }
+
+    if (_hasScannedOnce && _results.isEmpty) {
+      return ListView(
+        padding: const EdgeInsets.symmetric(horizontal: 24),
+        children: [
+          const SizedBox(height: 80),
+          const Icon(Icons.cloud_off, size: 48, color: Color(0xFFF59E0B)),
+          const SizedBox(height: 14),
+          const Text(
+            'Data saham belum berhasil diambil',
+            textAlign: TextAlign.center,
+            style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+          ),
+          const SizedBox(height: 8),
+          Text(
+            _lastErrorSummary ?? 'Periksa koneksi internet HP Anda.',
+            textAlign: TextAlign.center,
+            style: const TextStyle(color: Color(0xFF8B949E), fontSize: 13),
+          ),
+          const SizedBox(height: 18),
+          Center(
+            child: FilledButton.icon(
+              onPressed: () => _scanTickers(_watchlist, replaceAll: true),
+              icon: const Icon(Icons.refresh),
+              label: const Text('Coba Scan Lagi'),
+            ),
+          ),
+        ],
+      );
+    }
+
+    return ListView(
+      children: const [
+        SizedBox(height: 100),
+        Center(
+          child: Text(
+            'Tidak ada saham yang cocok dengan filter ini.',
+            style: TextStyle(color: Color(0xFF8B949E)),
+          ),
+        ),
+      ],
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final items = _filteredResults;
@@ -492,13 +659,16 @@ class _ScannerHomePageState extends State<ScannerHomePage> {
         title: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            const Text('IDX Scanner (Yahoo Finance)',
+            const Text('IDX Scanner v1.2',
                 style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
-            if (_lastUpdated != null)
-              Text(
-                'Update: ${_lastUpdated!.hour.toString().padLeft(2, '0')}:${_lastUpdated!.minute.toString().padLeft(2, '0')} · ${_results.length}/${_watchlist.length} emiten',
-                style: const TextStyle(fontSize: 11, color: Color(0xFF8B949E)),
-              ),
+            Text(
+              _isLoading
+                  ? 'Memindai $_scanDone/$_scanTotal emiten...'
+                  : _lastUpdated != null
+                      ? 'Update: ${_lastUpdated!.hour.toString().padLeft(2, '0')}:${_lastUpdated!.minute.toString().padLeft(2, '0')} · ${_results.length}/${_watchlist.length} emiten'
+                      : 'Siap memindai Yahoo Finance',
+              style: const TextStyle(fontSize: 11, color: Color(0xFF8B949E)),
+            ),
           ],
         ),
         actions: [
@@ -563,24 +733,16 @@ class _ScannerHomePageState extends State<ScannerHomePage> {
               },
             ),
           ),
-          if (_isLoading) const LinearProgressIndicator(minHeight: 2),
+          if (_isLoading)
+            LinearProgressIndicator(
+              minHeight: 2,
+              value: _scanTotal > 0 ? _scanDone / _scanTotal : null,
+            ),
           Expanded(
             child: RefreshIndicator(
               onRefresh: () => _scanTickers(_watchlist, replaceAll: true),
               child: items.isEmpty
-                  ? ListView(
-                      children: [
-                        const SizedBox(height: 100),
-                        Center(
-                          child: Text(
-                            _isLoading
-                                ? 'Memindai data Yahoo Finance...'
-                                : 'Tidak ada saham yang cocok dengan filter.',
-                            style: const TextStyle(color: Color(0xFF8B949E)),
-                          ),
-                        ),
-                      ],
-                    )
+                  ? _buildEmptyState()
                   : ListView.builder(
                       padding: const EdgeInsets.fromLTRB(12, 8, 12, 88),
                       itemCount: items.length,
