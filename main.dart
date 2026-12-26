@@ -74,100 +74,111 @@ class YahooFinanceService {
     final clean = rawTicker.trim().toUpperCase().replaceAll('.JK', '');
     if (clean.isEmpty) return null;
 
-    final uri = Uri.parse(
-      'https://query1.finance.yahoo.com/v8/finance/chart/$clean.JK?range=2mo&interval=1d',
-    );
+    final hosts = [
+      'query1.finance.yahoo.com',
+      'query2.finance.yahoo.com',
+    ];
 
-    try {
-      final response =
-          await http.get(uri, headers: _headers).timeout(const Duration(seconds: 10));
-      if (response.statusCode != 200) return null;
-
-      final decoded = jsonDecode(response.body) as Map<String, dynamic>;
-      final chart = decoded['chart'] as Map<String, dynamic>?;
-      final results = chart?['result'] as List<dynamic>?;
-      if (results == null || results.isEmpty) return null;
-
-      final item = results.first as Map<String, dynamic>;
-      final meta = (item['meta'] as Map<String, dynamic>?) ?? {};
-      final indicators = (item['indicators'] as Map<String, dynamic>?) ?? {};
-      final quoteList = (indicators['quote'] as List<dynamic>?) ?? [];
-      if (quoteList.isEmpty) return null;
-
-      final quote = quoteList.first as Map<String, dynamic>;
-      final closesRaw = (quote['close'] as List<dynamic>?) ?? [];
-      final volumesRaw = (quote['volume'] as List<dynamic>?) ?? [];
-      final highsRaw = (quote['high'] as List<dynamic>?) ?? [];
-      final lowsRaw = (quote['low'] as List<dynamic>?) ?? [];
-
-      final closes = closesRaw
-          .whereType<num>()
-          .map((e) => e.toDouble())
-          .toList();
-      final volumes = volumesRaw
-          .whereType<num>()
-          .map((e) => e.toDouble())
-          .toList();
-      final highs = highsRaw
-          .whereType<num>()
-          .map((e) => e.toDouble())
-          .toList();
-      final lows = lowsRaw
-          .whereType<num>()
-          .map((e) => e.toDouble())
-          .toList();
-
-      if (closes.length < 2) return null;
-
-      final latestPrice = (meta['regularMarketPrice'] as num?)?.toDouble() ?? closes.last;
-      final prevClose = closes.length >= 2
-          ? closes[closes.length - 2]
-          : ((meta['chartPreviousClose'] as num?)?.toDouble() ?? latestPrice);
-
-      final changePct = prevClose > 0 ? ((latestPrice - prevClose) / prevClose) * 100 : 0.0;
-
-      final latestVol = (meta['regularMarketVolume'] as num?)?.toDouble() ??
-          (volumes.isNotEmpty ? volumes.last : 0.0);
-
-      double avgVol10 = latestVol;
-      if (volumes.length >= 3) {
-        final historyEnd = volumes.length - 1;
-        final historyStart = max(0, historyEnd - 10);
-        final slice = volumes.sublist(historyStart, historyEnd);
-        if (slice.isNotEmpty) {
-          avgVol10 = slice.reduce((a, b) => a + b) / slice.length;
-        }
-      }
-      final volRatio = avgVol10 > 0 ? latestVol / avgVol10 : 1.0;
-
-      final rsi14 = _calculateRsi(closes, period: 14);
-      final smaSlice = closes.length >= 20 ? closes.sublist(closes.length - 20) : closes;
-      final sma20 = smaSlice.reduce((a, b) => a + b) / smaSlice.length;
-
-      final recentHighs = highs.length >= 20 ? highs.sublist(highs.length - 20) : highs;
-      final recentLows = lows.length >= 20 ? lows.sublist(lows.length - 20) : lows;
-      final high1m = recentHighs.isNotEmpty ? recentHighs.reduce(max) : latestPrice;
-      final low1m = recentLows.isNotEmpty ? recentLows.reduce(min) : latestPrice;
-
-      final signal = _classifySignal(changePct, volRatio, rsi14, latestPrice, sma20);
-
-      return StockScanResult(
-        ticker: clean,
-        price: latestPrice,
-        changePct: changePct,
-        prevClose: prevClose,
-        volume: latestVol,
-        avgVolume10: avgVol10,
-        volumeRatio: volRatio,
-        rsi14: rsi14,
-        sma20: sma20,
-        high1m: high1m,
-        low1m: low1m,
-        signal: signal,
+    for (final host in hosts) {
+      final uri = Uri.parse(
+        'https://$host/v8/finance/chart/$clean.JK?range=2mo&interval=1d',
       );
-    } catch (_) {
-      return null;
+      try {
+        final response = await http
+            .get(uri, headers: _headers)
+            .timeout(const Duration(seconds: 10));
+        if (response.statusCode != 200) continue;
+
+        final decoded = jsonDecode(response.body) as Map<String, dynamic>;
+        final chart = decoded['chart'] as Map<String, dynamic>?;
+        final results = chart?['result'] as List<dynamic>?;
+        if (results == null || results.isEmpty) continue;
+
+        final item = results.first as Map<String, dynamic>;
+        final meta = (item['meta'] as Map<String, dynamic>?) ?? {};
+        final indicators = (item['indicators'] as Map<String, dynamic>?) ?? {};
+        final quoteList = (indicators['quote'] as List<dynamic>?) ?? [];
+        if (quoteList.isEmpty) continue;
+
+        final quote = quoteList.first as Map<String, dynamic>;
+        final closes = ((quote['close'] as List<dynamic>?) ?? [])
+            .whereType<num>()
+            .map((e) => e.toDouble())
+            .toList();
+        final volumes = ((quote['volume'] as List<dynamic>?) ?? [])
+            .whereType<num>()
+            .map((e) => e.toDouble())
+            .toList();
+        final highs = ((quote['high'] as List<dynamic>?) ?? [])
+            .whereType<num>()
+            .map((e) => e.toDouble())
+            .toList();
+        final lows = ((quote['low'] as List<dynamic>?) ?? [])
+            .whereType<num>()
+            .map((e) => e.toDouble())
+            .toList();
+
+        if (closes.length < 2) continue;
+
+        final latestPrice =
+            (meta['regularMarketPrice'] as num?)?.toDouble() ?? closes.last;
+        final prevClose = closes.length >= 2
+            ? closes[closes.length - 2]
+            : ((meta['chartPreviousClose'] as num?)?.toDouble() ?? latestPrice);
+
+        final changePct =
+            prevClose > 0 ? ((latestPrice - prevClose) / prevClose) * 100 : 0.0;
+
+        final latestVol = (meta['regularMarketVolume'] as num?)?.toDouble() ??
+            (volumes.isNotEmpty ? volumes.last : 0.0);
+
+        double avgVol10 = latestVol;
+        if (volumes.length >= 3) {
+          final historyEnd = volumes.length - 1;
+          final historyStart = max(0, historyEnd - 10);
+          final slice = volumes.sublist(historyStart, historyEnd);
+          if (slice.isNotEmpty) {
+            avgVol10 = slice.reduce((a, b) => a + b) / slice.length;
+          }
+        }
+        final volRatio = avgVol10 > 0 ? latestVol / avgVol10 : 1.0;
+
+        final rsi14 = _calculateRsi(closes, period: 14);
+        final smaSlice =
+            closes.length >= 20 ? closes.sublist(closes.length - 20) : closes;
+        final sma20 = smaSlice.reduce((a, b) => a + b) / smaSlice.length;
+
+        final recentHighs =
+            highs.length >= 20 ? highs.sublist(highs.length - 20) : highs;
+        final recentLows =
+            lows.length >= 20 ? lows.sublist(lows.length - 20) : lows;
+        final high1m =
+            recentHighs.isNotEmpty ? recentHighs.reduce(max) : latestPrice;
+        final low1m =
+            recentLows.isNotEmpty ? recentLows.reduce(min) : latestPrice;
+
+        final signal =
+            _classifySignal(changePct, volRatio, rsi14, latestPrice, sma20);
+
+        return StockScanResult(
+          ticker: clean,
+          price: latestPrice,
+          changePct: changePct,
+          prevClose: prevClose,
+          volume: latestVol,
+          avgVolume10: avgVol10,
+          volumeRatio: volRatio,
+          rsi14: rsi14,
+          sma20: sma20,
+          high1m: high1m,
+          low1m: low1m,
+          signal: signal,
+        );
+      } catch (_) {
+        continue;
+      }
     }
+    return null;
   }
 
   static double _calculateRsi(List<double> closes, {int period = 14}) {
@@ -222,10 +233,16 @@ class _ScannerHomePageState extends State<ScannerHomePage> {
     'PTBA', 'CPIN', 'MDKA', 'TPIA', 'GOTO',
   ];
 
-  final List<String> _filters = ['SEMUA', 'BREAKOUT', 'OVERSOLD', 'MOMENTUM', 'OVERBOUGHT'];
+  final List<String> _filters = [
+    'SEMUA',
+    'BREAKOUT',
+    'OVERSOLD',
+    'MOMENTUM',
+    'OVERBOUGHT'
+  ];
   String _selectedFilter = 'SEMUA';
   String _searchQuery = '';
-  String _sortBy = 'change'; // change, volume, rsi
+  String _sortBy = 'change';
   bool _isLoading = false;
   DateTime? _lastUpdated;
   List<StockScanResult> _results = [];
@@ -233,29 +250,73 @@ class _ScannerHomePageState extends State<ScannerHomePage> {
   @override
   void initState() {
     super.initState();
-    _scanAll();
+    _scanTickers(_watchlist, replaceAll: true);
   }
 
-  Future<void> _scanAll() async {
-    if (_isLoading) return;
+  Future<void> _scanTickers(List<String> tickers, {bool replaceAll = false}) async {
+    if (_isLoading || tickers.isEmpty) return;
     setState(() => _isLoading = true);
 
     final fetched = <StockScanResult>[];
-    // Batch per 5 ticker agar ringan dan tidak kena rate limit
-    for (int i = 0; i < _watchlist.length; i += 5) {
-      final batch = _watchlist.sublist(i, min(i + 5, _watchlist.length));
-      final batchResults = await Future.wait(batch.map(YahooFinanceService.fetchStock));
-      for (final item in batchResults) {
-        if (item != null) fetched.add(item);
+    final failed = <String>[];
+
+    for (int i = 0; i < tickers.length; i += 5) {
+      final batch = tickers.sublist(i, min(i + 5, tickers.length));
+      final batchResults = await Future.wait(
+        batch.map((t) async => MapEntry(t, await YahooFinanceService.fetchStock(t))),
+      );
+      for (final entry in batchResults) {
+        if (entry.value != null) {
+          fetched.add(entry.value!);
+        } else {
+          failed.add(entry.key);
+        }
       }
     }
 
     if (!mounted) return;
     setState(() {
-      _results = fetched;
+      if (replaceAll) {
+        _results = fetched;
+      } else {
+        final byTicker = {for (final r in _results) r.ticker: r};
+        for (final r in fetched) {
+          byTicker[r.ticker] = r;
+        }
+        _results = byTicker.values.toList();
+      }
       _lastUpdated = DateTime.now();
       _isLoading = false;
     });
+
+    if (failed.isNotEmpty) {
+      final preview = failed.take(5).join(', ');
+      final extra = failed.length > 5 ? ' (+${failed.length - 5} lainnya)' : '';
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('Gagal scan: $preview$extra. Cek kode atau koneksi.'),
+          duration: const Duration(seconds: 4),
+        ),
+      );
+    } else if (!replaceAll && fetched.isNotEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('${fetched.length} saham berhasil ditambahkan & di-scan!'),
+          duration: const Duration(seconds: 2),
+        ),
+      );
+    }
+  }
+
+  List<String> _parseTickers(String raw) {
+    final parts = raw
+        .toUpperCase()
+        .split(RegExp(r'[\s,;]+'))
+        .map((e) => e.trim().replaceAll('.JK', ''))
+        .where((e) => RegExp(r'^[A-Z0-9]{2,6}$').hasMatch(e))
+        .toSet()
+        .toList();
+    return parts;
   }
 
   void _showAddTickerDialog() {
@@ -267,8 +328,9 @@ class _ScannerHomePageState extends State<ScannerHomePage> {
         content: TextField(
           controller: controller,
           textCapitalization: TextCapitalization.characters,
+          maxLines: 2,
           decoration: const InputDecoration(
-            hintText: 'Contoh: BRIS, BUKA, ITMG',
+            hintText: 'Pisahkan dengan koma/spasi\nContoh: BRIS, BUKA, ITMG',
             border: OutlineInputBorder(),
           ),
         ),
@@ -279,11 +341,26 @@ class _ScannerHomePageState extends State<ScannerHomePage> {
           ),
           FilledButton(
             onPressed: () async {
-              final code = controller.text.trim().toUpperCase().replaceAll('.JK', '');
+              final codes = _parseTickers(controller.text);
               Navigator.pop(ctx);
-              if (code.isEmpty || _watchlist.contains(code)) return;
-              setState(() => _watchlist.insert(0, code));
-              await _scanAll();
+              if (codes.isEmpty) {
+                ScaffoldMessenger.of(context).showSnackBar(
+                  const SnackBar(
+                    content: Text('Masukkan kode saham yang valid (contoh: BRIS, ITMG).'),
+                  ),
+                );
+                return;
+              }
+              setState(() {
+                for (final code in codes.reversed) {
+                  if (!_watchlist.contains(code)) {
+                    _watchlist.insert(0, code);
+                  }
+                }
+                _selectedFilter = 'SEMUA';
+                _searchQuery = '';
+              });
+              await _scanTickers(codes, replaceAll: false);
             },
             child: const Text('Tambah & Scan'),
           ),
@@ -294,7 +371,8 @@ class _ScannerHomePageState extends State<ScannerHomePage> {
 
   List<StockScanResult> get _filteredResults {
     final list = _results.where((s) {
-      final matchesFilter = _selectedFilter == 'SEMUA' || s.signal == _selectedFilter;
+      final matchesFilter =
+          _selectedFilter == 'SEMUA' || s.signal == _selectedFilter;
       final matchesSearch =
           _searchQuery.isEmpty || s.ticker.contains(_searchQuery.toUpperCase());
       return matchesFilter && matchesSearch;
@@ -371,16 +449,20 @@ class _ScannerHomePageState extends State<ScannerHomePage> {
               style: TextStyle(
                 fontSize: 18,
                 fontWeight: FontWeight.w600,
-                color: stock.changePct >= 0 ? const Color(0xFF00C896) : const Color(0xFFFF5C5C),
+                color: stock.changePct >= 0
+                    ? const Color(0xFF00C896)
+                    : const Color(0xFFFF5C5C),
               ),
             ),
             const SizedBox(height: 16),
             _detailRow('Prev Close', 'Rp ${stock.prevClose.toStringAsFixed(0)}'),
             _detailRow('Volume', _formatNumber(stock.volume)),
-            _detailRow('Volume Ratio (vs 10D)', '${stock.volumeRatio.toStringAsFixed(2)}x'),
+            _detailRow(
+                'Volume Ratio (vs 10D)', '${stock.volumeRatio.toStringAsFixed(2)}x'),
             _detailRow('RSI (14)', stock.rsi14.toStringAsFixed(1)),
             _detailRow('SMA (20)', 'Rp ${stock.sma20.toStringAsFixed(0)}'),
-            _detailRow('Range 20 Hari', 'Rp ${stock.low1m.toStringAsFixed(0)} - Rp ${stock.high1m.toStringAsFixed(0)}'),
+            _detailRow('Range 20 Hari',
+                'Rp ${stock.low1m.toStringAsFixed(0)} - Rp ${stock.high1m.toStringAsFixed(0)}'),
             const SizedBox(height: 12),
           ],
         ),
@@ -410,7 +492,8 @@ class _ScannerHomePageState extends State<ScannerHomePage> {
         title: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            const Text('IDX Scanner (Yahoo Finance)', style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
+            const Text('IDX Scanner (Yahoo Finance)',
+                style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
             if (_lastUpdated != null)
               Text(
                 'Update: ${_lastUpdated!.hour.toString().padLeft(2, '0')}:${_lastUpdated!.minute.toString().padLeft(2, '0')} · ${_results.length}/${_watchlist.length} emiten',
@@ -424,14 +507,16 @@ class _ScannerHomePageState extends State<ScannerHomePage> {
             tooltip: 'Urutkan',
             onSelected: (val) => setState(() => _sortBy = val),
             itemBuilder: (_) => const [
-              PopupMenuItem(value: 'change', child: Text('Urutkan: % Change Tertinggi')),
-              PopupMenuItem(value: 'volume', child: Text('Urutkan: Volume Spike')),
+              PopupMenuItem(
+                  value: 'change', child: Text('Urutkan: % Change Tertinggi')),
+              PopupMenuItem(
+                  value: 'volume', child: Text('Urutkan: Volume Spike')),
               PopupMenuItem(value: 'rsi', child: Text('Urutkan: RSI Terendah')),
             ],
           ),
           IconButton(
             icon: const Icon(Icons.refresh),
-            onPressed: _scanAll,
+            onPressed: () => _scanTickers(_watchlist, replaceAll: true),
             tooltip: 'Scan Ulang',
           ),
         ],
@@ -481,7 +566,7 @@ class _ScannerHomePageState extends State<ScannerHomePage> {
           if (_isLoading) const LinearProgressIndicator(minHeight: 2),
           Expanded(
             child: RefreshIndicator(
-              onRefresh: _scanAll,
+              onRefresh: () => _scanTickers(_watchlist, replaceAll: true),
               child: items.isEmpty
                   ? ListView(
                       children: [
@@ -514,7 +599,8 @@ class _ScannerHomePageState extends State<ScannerHomePage> {
                                 children: [
                                   Expanded(
                                     child: Column(
-                                      crossAxisAlignment: CrossAxisAlignment.start,
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.start,
                                       children: [
                                         Row(
                                           children: [
@@ -527,14 +613,19 @@ class _ScannerHomePageState extends State<ScannerHomePage> {
                                             ),
                                             const SizedBox(width: 8),
                                             Container(
-                                              padding: const EdgeInsets.symmetric(
+                                              padding:
+                                                  const EdgeInsets.symmetric(
                                                 horizontal: 8,
                                                 vertical: 2,
                                               ),
                                               decoration: BoxDecoration(
-                                                color: sigColor.withValues(alpha: 0.16),
-                                                borderRadius: BorderRadius.circular(6),
-                                                border: Border.all(color: sigColor.withValues(alpha: 0.7)),
+                                                color: sigColor.withValues(
+                                                    alpha: 0.16),
+                                                borderRadius:
+                                                    BorderRadius.circular(6),
+                                                border: Border.all(
+                                                    color: sigColor.withValues(
+                                                        alpha: 0.7)),
                                               ),
                                               child: Text(
                                                 s.signal,
