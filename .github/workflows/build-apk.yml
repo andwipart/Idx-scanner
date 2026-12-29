@@ -37,12 +37,41 @@ jobs:
             flutter create --org id.idxscanner --project-name idx_stock_scanner --platforms=android .
           fi
 
-      - name: Ensure INTERNET permission in AndroidManifest
+      - name: Patch AndroidManifest and Gradle for notifications
         run: |
-          MANIFEST="android/app/src/main/AndroidManifest.xml"
-          if ! grep -q "android.permission.INTERNET" "$MANIFEST"; then
-            sed -i 's|<application|<uses-permission android:name="android.permission.INTERNET"/>\n    <application|' "$MANIFEST"
-          fi
+          python3 -c '
+          import os
+
+          mpath = "android/app/src/main/AndroidManifest.xml"
+          m = open(mpath, encoding="utf-8").read()
+          for perm in [
+              "<uses-permission android:name=\"android.permission.INTERNET\"/>",
+              "<uses-permission android:name=\"android.permission.POST_NOTIFICATIONS\"/>",
+          ]:
+              if perm not in m:
+                  m = m.replace("<application", perm + "\n    <application", 1)
+          open(mpath, "w", encoding="utf-8").write(m)
+
+          kts = "android/app/build.gradle.kts"
+          groovy = "android/app/build.gradle"
+          if os.path.exists(kts):
+              g = open(kts, encoding="utf-8").read()
+              if "isCoreLibraryDesugaringEnabled" not in g:
+                  g = g.replace("compileOptions {", "compileOptions {\n        isCoreLibraryDesugaringEnabled = true", 1)
+              if "desugar_jdk_libs" not in g:
+                  g += "\ndependencies {\n    coreLibraryDesugaring(\"com.android.tools:desugar_jdk_libs:2.1.4\")\n}\n"
+              open(kts, "w", encoding="utf-8").write(g)
+              print("Patched build.gradle.kts")
+          elif os.path.exists(groovy):
+              g = open(groovy, encoding="utf-8").read()
+              if "coreLibraryDesugaringEnabled" not in g:
+                  g = g.replace("compileOptions {", "compileOptions {\n        coreLibraryDesugaringEnabled true", 1)
+              if "desugar_jdk_libs" not in g:
+                  g += "\ndependencies {\n    coreLibraryDesugaring \"com.android.tools:desugar_jdk_libs:2.1.4\"\n}\n"
+              open(groovy, "w", encoding="utf-8").write(g)
+              print("Patched build.gradle")
+          print("Manifest and Gradle patched OK")
+          '
 
       - name: Install dependencies
         run: flutter pub get
