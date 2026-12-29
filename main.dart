@@ -963,6 +963,7 @@ class _ScannerHomePageState extends State<ScannerHomePage> {
   final List<String> _filters = [
     'SEMUA',
     'LAYAK BELI',
+    'SEARAH',
     'WATCHLIST',
     'BREAKOUT',
     'OVERSOLD',
@@ -1015,11 +1016,46 @@ class _ScannerHomePageState extends State<ScannerHomePage> {
     }
   }
 
+  Set<String> _aligned = {};
+  bool _checkingMtf = false;
+  String _mtfStatus = 'Belum dicek';
+
+  Future<void> _checkMtf() async {
+    if (_checkingMtf) return;
+    _checkingMtf = true;
+    final tickers = {..._savedWatchlist.keys, ..._scanUniverse}.toList();
+    final found = <String>{};
+    var failed = 0;
+    for (var i = 0; i < tickers.length; i++) {
+      if (!mounted) return;
+      setState(() => _mtfStatus = 'Mengecek ${i + 1}/${tickers.length}...');
+      final ok = await MtfService.isAligned(tickers[i]);
+      if (ok == null) failed++;
+      if (ok == true) found.add(tickers[i]);
+    }
+    _checkingMtf = false;
+    if (!mounted) return;
+    final now = TimeOfDay.now();
+    setState(() {
+      _aligned = found;
+      _mtfStatus =
+          '${found.length} searah naik · dicek ${now.hour.toString().padLeft(2, '0')}.${now.minute.toString().padLeft(2, '0')}'
+          '${failed > 0 ? ' · $failed gagal' : ''}';
+    });
+  }
+
   bool _standby = false;
   bool _standbyBusy = false;
 
   void _onTaskData(Object data) {
-    if (data == 'stopped' && mounted) setState(() => _standby = false);
+    if (!mounted) return;
+    if (data == 'stopped') setState(() => _standby = false);
+    if (data is List) {
+      setState(() {
+        _aligned = data.cast<String>().toSet();
+        _mtfStatus = '${_aligned.length} searah naik · dari scan standby';
+      });
+    }
   }
 
   Future<void> _refreshStandby() async {
@@ -1405,6 +1441,8 @@ class _ScannerHomePageState extends State<ScannerHomePage> {
     final list = _results.where((s) {
       final matchesFilter = _selectedFilter == 'SEMUA'
           ? true
+          : _selectedFilter == 'SEARAH'
+              ? _aligned.contains(s.ticker)
           : _selectedFilter == 'LAYAK BELI'
               ? s.isLayakBeli
               : _selectedFilter == 'WATCHLIST'
@@ -2126,11 +2164,31 @@ class _ScannerHomePageState extends State<ScannerHomePage> {
                       : f == 'WATCHLIST'
                           ? const Color(0xFFF59E0B).withValues(alpha: 0.25)
                           : null,
-                  onSelected: (_) => setState(() => _selectedFilter = f),
+                  onSelected: (_) {
+                    setState(() => _selectedFilter = f);
+                    if (f == 'SEARAH') _checkMtf();
+                  },
                 );
               },
             ),
           ),
+          if (_selectedFilter == 'SEARAH')
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 12),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      '5m · 15m · 30m · 1J · 4J · Harian\n$_mtfStatus',
+                      style: const TextStyle(
+                          fontSize: 11, color: Color(0xFF8B949E)),
+                    ),
+                  ),
+                  TextButton(
+                      onPressed: _checkMtf, child: const Text('Cek ulang')),
+                ],
+              ),
+            ),
           if (_isLoading)
             LinearProgressIndicator(
               minHeight: 2,
@@ -2500,6 +2558,8 @@ class ScanTaskHandler extends TaskHandler {
       final base = Map<String, dynamic>.from(state['base'] as Map? ?? {});
 
       final alerts = <String>[];
+      final aligned = <String>[];
+      final newAligned = <String>[];
       var ok = 0;
       for (var i = 0; i < tickers.length; i += 2) {
         final batch = tickers.sublist(i, min(i + 2, tickers.length));
@@ -2510,6 +2570,12 @@ class ScanTaskHandler extends TaskHandler {
           if (s == null) continue;
           ok++;
           final price = s.price.toStringAsFixed(0);
+          if (await MtfService.isAligned(s.ticker) == true) {
+            aligned.add(s.ticker);
+            if (sent.add('${s.ticker}:mtf')) {
+              newAligned.add('${s.ticker} Rp $price');
+            }
+          }
           if (s.isLayakBeli && sent.add('${s.ticker}:layak')) {
             alerts.add('${s.ticker} LAYAK BELI Rp $price (skor ${s.buyScore})');
           }
@@ -2547,6 +2613,26 @@ class ScanTaskHandler extends TaskHandler {
         );
       }
 
+      if (newAligned.isNotEmpty) {
+        final body =
+            'Searah naik 5m, 15m, 30m, 1J, 4J, Harian:\n${newAligned.join('\n')}';
+        await _notifications.show(
+          1001,
+          'BUY searah: ${newAligned.length} saham',
+          body,
+          NotificationDetails(
+            android: AndroidNotificationDetails(
+              'mtf_alerts',
+              'Sinyal BUY searah',
+              importance: Importance.max,
+              priority: Priority.high,
+              styleInformation: BigTextStyleInformation(body),
+            ),
+          ),
+        );
+      }
+      FlutterForegroundTask.sendDataToMain(aligned);
+
       state['sent'] = sent.toList();
       state['base'] = base;
       await prefs.setString(_stateKey, jsonEncode(state));
@@ -2561,5 +2647,85 @@ class ScanTaskHandler extends TaskHandler {
     } finally {
       _scanning = false;
     }
+  }
+}
+
+// ================== SEARAH MULTI TIMEFRAME ==================
+
+class MtfService {
+  /// true = naik di semua timeframe, false = tidak, null = data gagal diambil.
+  static Future<bool?> isAligned(String ticker) async {
+    // Harian dicek dulu; berhenti di timeframe pertama yang tidak naik.
+    final daily = await _bars(ticker, '1d', '6mo');
+    if (daily == null) return null;
+    if (!_isUp(daily.map((b) => b.value).toList())) return false;
+
+    final hourly = await _bars(ticker, '60m', '3mo');
+    if (hourly == null) return null;
+    if (!_isUp(hourly.map((b) => b.value).toList())) return false;
+    if (!_isUp(_toFourHour(hourly))) return false;
+
+    for (final tf in const [('30m', '1mo'), ('15m', '1mo'), ('5m', '5d')]) {
+      final bars = await _bars(ticker, tf.$1, tf.$2);
+      if (bars == null) return null;
+      if (!_isUp(bars.map((b) => b.value).toList())) return false;
+    }
+    return true;
+  }
+
+  /// Naik: harga di atas EMA20 dan EMA9 di atas EMA20.
+  static bool _isUp(List<double> closes) {
+    if (closes.length < 21) return false;
+    double ema(int period) {
+      final k = 2 / (period + 1);
+      var value = closes.first;
+      for (final c in closes.skip(1)) {
+        value = c * k + value * (1 - k);
+      }
+      return value;
+    }
+
+    final slow = ema(20);
+    return closes.last > slow && ema(9) > slow;
+  }
+
+  // Candle 4 jam disusun dari candle 1 jam: sebelum 13.00 WIB dan sesudahnya.
+  static List<double> _toFourHour(List<MapEntry<DateTime, double>> hourly) {
+    final blocks = <String, double>{};
+    for (final b in hourly) {
+      final t = b.key;
+      blocks['${t.year}-${t.month}-${t.day}-${t.hour < 13 ? 1 : 2}'] = b.value;
+    }
+    return blocks.values.toList();
+  }
+
+  /// Daftar (waktu WIB, harga penutupan).
+  static Future<List<MapEntry<DateTime, double>>?> _bars(
+      String ticker, String interval, String range) async {
+    for (final host in ['query1.finance.yahoo.com', 'query2.finance.yahoo.com']) {
+      try {
+        final response = await http.get(
+          Uri.parse(
+              'https://$host/v8/finance/chart/$ticker.JK?range=$range&interval=$interval'),
+          headers: YahooFinanceService._headers,
+        ).timeout(const Duration(seconds: 12));
+        if (response.statusCode != 200) continue;
+        final item = jsonDecode(response.body)['chart']['result'][0];
+        final times = item['timestamp'] as List<dynamic>;
+        final closes = item['indicators']['quote'][0]['close'] as List<dynamic>;
+        final bars = <MapEntry<DateTime, double>>[];
+        for (var i = 0; i < min(times.length, closes.length); i++) {
+          final c = closes[i];
+          if (c is! num) continue;
+          final wib = DateTime.fromMillisecondsSinceEpoch(
+            (times[i] as int) * 1000,
+            isUtc: true,
+          ).add(const Duration(hours: 7));
+          bars.add(MapEntry(wib, c.toDouble()));
+        }
+        return bars;
+      } catch (_) {}
+    }
+    return null;
   }
 }
