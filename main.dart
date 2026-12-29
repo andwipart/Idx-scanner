@@ -2,11 +2,77 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:math';
 import 'package:flutter/material.dart';
+import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 
-void main() {
+final FlutterLocalNotificationsPlugin _notifPlugin =
+    FlutterLocalNotificationsPlugin();
+
+Future<void> main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  await NotificationHelper.init();
   runApp(const IdxScannerApp());
+}
+
+class NotificationHelper {
+  static bool _initialized = false;
+
+  static Future<void> init() async {
+    if (_initialized) return;
+    const androidInit = AndroidInitializationSettings('@mipmap/ic_launcher');
+    const initSettings = InitializationSettings(android: androidInit);
+    await _notifPlugin.initialize(initSettings);
+
+    final androidPlugin = _notifPlugin.resolvePlatformSpecificImplementation<
+        AndroidFlutterLocalNotificationsPlugin>();
+    await androidPlugin?.requestNotificationsPermission();
+    _initialized = true;
+  }
+
+  static Future<void> showStockAlert({
+    required int id,
+    required String title,
+    required String body,
+  }) async {
+    await init();
+    const androidDetails = AndroidNotificationDetails(
+      'idx_watchlist_alerts',
+      'IDX Watchlist Alerts',
+      channelDescription:
+          'Notifikasi kenaikan harga saham Watchlist lengkap dengan Entry, TP, dan SL',
+      importance: Importance.max,
+      priority: Priority.high,
+      playSound: true,
+      enableVibration: true,
+      styleInformation: BigTextStyleInformation(''),
+    );
+    const details = NotificationDetails(android: androidDetails);
+    await _notifPlugin.show(id, title, body, details);
+  }
+}
+
+enum ScanTimeframe {
+  m5('5m', '5m', '5d', '5m', false),
+  m15('15m', '15m', '1mo', '15m', false),
+  m30('30m', '30m', '1mo', '30m', false),
+  m60('60m', '60m', '1mo', '60m', false),
+  h4('4j', '4 Jam', '3mo', '60m', true),
+  d1('1d', 'Daily', '3mo', '1d', false);
+
+  final String shortLabel;
+  final String displayLabel;
+  final String range;
+  final String yahooInterval;
+  final bool aggregate4h;
+
+  const ScanTimeframe(
+    this.shortLabel,
+    this.displayLabel,
+    this.range,
+    this.yahooInterval,
+    this.aggregate4h,
+  );
 }
 
 class IdxScannerApp extends StatelessWidget {
@@ -104,6 +170,7 @@ class TradePlan {
 class StockScanResult {
   final String ticker;
   final String companyName;
+  final String tfLabel;
   final double price;
   final double changePct;
   final double prevClose;
@@ -127,6 +194,7 @@ class StockScanResult {
   const StockScanResult({
     required this.ticker,
     required this.companyName,
+    required this.tfLabel,
     required this.price,
     required this.changePct,
     required this.prevClose,
@@ -166,7 +234,10 @@ class YahooFinanceService {
     'Accept-Language': 'en-US,en;q=0.9',
   };
 
-  static Future<FetchOutcome> fetchStock(String rawTicker) async {
+  static Future<FetchOutcome> fetchStock(
+    String rawTicker, {
+    required ScanTimeframe timeframe,
+  }) async {
     final clean = rawTicker.trim().toUpperCase().replaceAll('.JK', '');
     if (clean.isEmpty) {
       return const FetchOutcome(error: 'Kode kosong');
@@ -181,7 +252,7 @@ class YahooFinanceService {
 
     for (final host in hosts) {
       final uri = Uri.parse(
-        'https://$host/v8/finance/chart/$clean.JK?range=3mo&interval=1d',
+        'https://$host/v8/finance/chart/$clean.JK?range=${timeframe.range}&interval=${timeframe.yahooInterval}',
       );
       try {
         final response = await http
@@ -231,12 +302,7 @@ class YahooFinanceService {
           volsRaw.length,
         ].reduce(min);
 
-        final allCandles = <CandleData>[];
-        final closes = <double>[];
-        final volumes = <double>[];
-        final highs = <double>[];
-        final lows = <double>[];
-
+        final rawCandles = <CandleData>[];
         for (int i = 0; i < len; i++) {
           final o = opensRaw[i];
           final h = highsRaw[i];
@@ -244,36 +310,53 @@ class YahooFinanceService {
           final c = closesRaw[i];
           final v = volsRaw[i];
           if (o is num && h is num && l is num && c is num) {
-            final cd = c.toDouble();
-            final vd = v is num ? v.toDouble() : 0.0;
-            closes.add(cd);
-            volumes.add(vd);
-            highs.add(h.toDouble());
-            lows.add(l.toDouble());
-
-            double? smaPoint;
-            if (closes.length >= 20) {
-              final s = closes.sublist(closes.length - 20);
-              smaPoint = s.reduce((a, b) => a + b) / 20.0;
-            }
-            allCandles.add(CandleData(
+            rawCandles.add(CandleData(
               open: o.toDouble(),
               high: h.toDouble(),
               low: l.toDouble(),
-              close: cd,
-              volume: vd,
-              sma20: smaPoint,
+              close: c.toDouble(),
+              volume: v is num ? v.toDouble() : 0.0,
             ));
           }
         }
 
-        if (closes.length < 2 || allCandles.length < 2) {
-          lastError = 'Histori kurang (<2 hari)';
+        final baseCandles =
+            timeframe.aggregate4h ? _aggregateCandles(rawCandles, 4) : rawCandles;
+
+        if (baseCandles.length < 2) {
+          lastError = 'Histori kurang (<2 candle)';
           continue;
         }
 
-        final displayCandles = allCandles.length > 30
-            ? allCandles.sublist(allCandles.length - 30)
+        // Hitung SMA20 untuk setiap candle
+        final closes = <double>[];
+        final volumes = <double>[];
+        final highs = <double>[];
+        final lows = <double>[];
+        final allCandles = <CandleData>[];
+
+        for (final c in baseCandles) {
+          closes.add(c.close);
+          volumes.add(c.volume);
+          highs.add(c.high);
+          lows.add(c.low);
+          double? smaPoint;
+          if (closes.length >= 20) {
+            final slice = closes.sublist(closes.length - 20);
+            smaPoint = slice.reduce((a, b) => a + b) / 20.0;
+          }
+          allCandles.add(CandleData(
+            open: c.open,
+            high: c.high,
+            low: c.low,
+            close: c.close,
+            volume: c.volume,
+            sma20: smaPoint,
+          ));
+        }
+
+        final displayCandles = allCandles.length > 32
+            ? allCandles.sublist(allCandles.length - 32)
             : allCandles;
 
         final companyName = (meta['shortName'] as String?) ??
@@ -289,9 +372,7 @@ class YahooFinanceService {
         final changePct =
             prevClose > 0 ? ((latestPrice - prevClose) / prevClose) * 100 : 0.0;
 
-        final latestVol = (meta['regularMarketVolume'] as num?)?.toDouble() ??
-            (volumes.isNotEmpty ? volumes.last : 0.0);
-
+        final latestVol = volumes.isNotEmpty ? volumes.last : 0.0;
         double avgVol10 = latestVol;
         if (volumes.length >= 3) {
           final historyEnd = volumes.length - 1;
@@ -336,6 +417,7 @@ class YahooFinanceService {
           sma20: sma20,
           high1m: high1m,
           lastCandle: displayCandles.last,
+          tfLabel: timeframe.displayLabel,
         );
 
         final plan = _buildTradePlan(
@@ -348,12 +430,14 @@ class YahooFinanceService {
           changePct: changePct,
           buyScore: eval.score,
           isLayakBeli: eval.isLayakBeli,
+          tfLabel: timeframe.displayLabel,
         );
 
         return FetchOutcome(
           stock: StockScanResult(
             ticker: clean,
             companyName: companyName,
+            tfLabel: timeframe.displayLabel,
             price: latestPrice,
             changePct: changePct,
             prevClose: prevClose,
@@ -391,6 +475,27 @@ class YahooFinanceService {
     return FetchOutcome(error: lastError);
   }
 
+  static List<CandleData> _aggregateCandles(List<CandleData> input, int groupSize) {
+    final result = <CandleData>[];
+    for (int i = 0; i < input.length; i += groupSize) {
+      final chunk = input.sublist(i, min(i + groupSize, input.length));
+      if (chunk.isEmpty) continue;
+      final open = chunk.first.open;
+      final close = chunk.last.close;
+      final high = chunk.map((c) => c.high).reduce(max);
+      final low = chunk.map((c) => c.low).reduce(min);
+      final vol = chunk.map((c) => c.volume).reduce((a, b) => a + b);
+      result.add(CandleData(
+        open: open,
+        high: high,
+        low: low,
+        close: close,
+        volume: vol,
+      ));
+    }
+    return result;
+  }
+
   static TradePlan _buildTradePlan({
     required double price,
     required double sma20,
@@ -401,22 +506,21 @@ class YahooFinanceService {
     required double changePct,
     required int buyScore,
     required bool isLayakBeli,
+    required String tfLabel,
   }) {
     final entryLow = max(1.0, (price * 0.985).roundToDouble());
     final entryHigh = max(entryLow, (price * 1.005).roundToDouble());
     final midEntry = (entryLow + entryHigh) / 2.0;
 
-    // Support & Stop Loss: di bawah Low 5H atau maks risiko ~6%, min ~3.5%
     double rawSl = min(low5d * 0.99, midEntry * 0.96);
-    final minAllowedSl = midEntry * 0.935; // batas maksimal rugi ~6.5%
-    final maxAllowedSl = midEntry * 0.97; // minimal jarak ~3%
+    final minAllowedSl = midEntry * 0.935;
+    final maxAllowedSl = midEntry * 0.97;
     double sl = rawSl.clamp(minAllowedSl, maxAllowedSl).roundToDouble();
     if (sl >= midEntry) sl = (midEntry * 0.96).roundToDouble();
 
     final riskPerShare = max(1.0, midEntry - sl);
     final riskPct = (riskPerShare / midEntry) * 100.0;
 
-    // Target Profit 1 & 2 berbasis Resistance 20H & Risk/Reward
     final minTp1 = midEntry + riskPerShare * 1.5;
     final tp1 = max(high1m, minTp1).roundToDouble();
     final tp2 = max(tp1 * 1.04, midEntry + riskPerShare * 2.5).roundToDouble();
@@ -435,27 +539,27 @@ class YahooFinanceService {
     } else if (rsi14 >= 72) {
       aiAction = 'HINDARI KEJAR HARGA';
       aiSummary =
-          'RSI ${rsi14.toStringAsFixed(1)} sudah jenuh beli. Lebih bijak tunggu koreksi sehat dekat SMA20 (Rp ${sma20.toStringAsFixed(0)}) sebelum masuk.';
+          'Pada TF $tfLabel, RSI ${rsi14.toStringAsFixed(1)} sudah jenuh beli. Lebih bijak tunggu koreksi dekat SMA20 (Rp ${sma20.toStringAsFixed(0)}).';
     } else if (isLayakBeli && volumeRatio >= 1.5 && price >= sma20) {
       aiAction = 'BUY ON BREAKOUT';
       aiSummary =
-          'Kombinasi terkuat: tren di atas SMA20 dengan lonjakan volume ${volumeRatio.toStringAsFixed(2)}x. Cicil di area entry Rp ${entryLow.toStringAsFixed(0)}–${entryHigh.toStringAsFixed(0)}, disiplin SL di Rp ${sl.toStringAsFixed(0)} dengan potensi TP1 Rp ${tp1.toStringAsFixed(0)} (R:R 1:${rrRatio.toStringAsFixed(1)}).';
+          'TF $tfLabel kuat: harga di atas SMA20 dengan lonjakan volume ${volumeRatio.toStringAsFixed(2)}x. Area Entry Rp ${entryLow.toStringAsFixed(0)}–${entryHigh.toStringAsFixed(0)}, SL Rp ${sl.toStringAsFixed(0)}, TP1 Rp ${tp1.toStringAsFixed(0)} (R:R 1:${rrRatio.toStringAsFixed(1)}).';
     } else if (isLayakBeli && rsi14 <= 40) {
       aiAction = 'BUY ON WEAKNESS';
       aiSummary =
-          'RSI rendah (${rsi14.toStringAsFixed(1)}) memberi peluang pantulan teknikal. Masuk bertahap porsi kecil dan pastikan tidak jebol support/SL Rp ${sl.toStringAsFixed(0)}.';
+          'TF $tfLabel RSI rendah (${rsi14.toStringAsFixed(1)}), peluang pantulan teknikal. Cicil porsi kecil dan disiplin SL di Rp ${sl.toStringAsFixed(0)}.';
     } else if (isLayakBeli) {
       aiAction = 'AKUMULASI BERTAHAP';
       aiSummary =
-          'Struktur cukup sehat (skor $buyScore/100) dengan tren terjaga. Bagus untuk dipantau masuk di area Rp ${entryLow.toStringAsFixed(0)}–${entryHigh.toStringAsFixed(0)} dan konfirmasi tambahan volume >1.2x.';
+          'Struktur TF $tfLabel sehat (skor $buyScore/100). Pantau entry di Rp ${entryLow.toStringAsFixed(0)}–${entryHigh.toStringAsFixed(0)} dengan konfirmasi volume >1.2x.';
     } else if (buyScore >= 45 && changePct >= 0) {
       aiAction = 'PANTAU / WAIT & SEE';
       aiSummary =
-          'Mulai ada tanda positif tapi belum lengkap. Tunggu penutupan kuat di atas SMA20 (Rp ${sma20.toStringAsFixed(0)}) disertai volume ramai.';
+          'Pada TF $tfLabel mulai ada sinyal positif tapi belum lengkap. Tunggu penutupan kuat di atas SMA20 (Rp ${sma20.toStringAsFixed(0)}).';
     } else {
       aiAction = 'TUNGGU KONFIRMASI';
       aiSummary =
-          'Tekanan jual masih dominan atau volume sepi. Belum ideal untuk entry baru—simpan di pantauan jika tertarik menunggu pembalikan.';
+          'Pada TF $tfLabel tekanan jual masih dominan atau volume tipis. Belum ideal untuk entry baru.';
     }
 
     return TradePlan(
@@ -486,6 +590,7 @@ class YahooFinanceService {
     required double sma20,
     required double high1m,
     required CandleData lastCandle,
+    required String tfLabel,
   }) {
     int score = 0;
     final reasons = <String>[];
@@ -503,17 +608,17 @@ class YahooFinanceService {
     if (price >= sma20 && distSma <= 12.0) {
       score += 25;
       reasons.add(
-        'Harga di atas SMA20 (${sma20.toStringAsFixed(0)}, +${distSma.toStringAsFixed(1)}%) — tren jangka pendek positif.',
+        'TF $tfLabel: harga di atas SMA20 (${sma20.toStringAsFixed(0)}, +${distSma.toStringAsFixed(1)}%).',
       );
     } else if (distSma > 12.0) {
       score += 12;
       risks.add(
-        'Harga sudah cukup jauh di atas SMA20 (+${distSma.toStringAsFixed(1)}%), rawan pullback.',
+        'Harga sudah jauh di atas SMA20 (+${distSma.toStringAsFixed(1)}%), rawan pullback.',
       );
     } else if (distSma >= -3.5) {
       score += 14;
       reasons.add(
-        'Harga menempel di bawah SMA20 (${sma20.toStringAsFixed(0)}) — dekat titik konfirmasi breakout.',
+        'Harga menempel di bawah SMA20 (${sma20.toStringAsFixed(0)}) — dekat titik breakout.',
       );
     } else {
       risks.add(
@@ -524,29 +629,29 @@ class YahooFinanceService {
     if (volumeRatio >= 1.5) {
       score += 25;
       reasons.add(
-        'Volume melonjak ${volumeRatio.toStringAsFixed(2)}x dari rata-rata 10 hari (akumulasi/minat beli kuat).',
+        'Volume melonjak ${volumeRatio.toStringAsFixed(2)}x dari rata-rata 10 candle.',
       );
     } else if (volumeRatio >= 1.15) {
       score += 15;
       reasons.add(
-        'Volume mulai ramai (${volumeRatio.toStringAsFixed(2)}x rata-rata 10 hari).',
+        'Volume mulai ramai (${volumeRatio.toStringAsFixed(2)}x rata-rata).',
       );
     } else if (volumeRatio < 0.7) {
       score -= 5;
       risks.add(
-        'Volume relatif sepi (${volumeRatio.toStringAsFixed(2)}x) — pergerakan rawan tidak berkelanjutan.',
+        'Volume relatif sepi (${volumeRatio.toStringAsFixed(2)}x).',
       );
     }
 
     if (rsi14 >= 40 && rsi14 <= 65) {
       score += 20;
       reasons.add(
-        'RSI ${rsi14.toStringAsFixed(1)} berada di zona sehat (belum jenuh beli, ruang naik masih lega).',
+        'RSI ${rsi14.toStringAsFixed(1)} di zona sehat (belum jenuh beli).',
       );
     } else if (rsi14 >= 25 && rsi14 < 40) {
       score += 15;
       reasons.add(
-        'RSI ${rsi14.toStringAsFixed(1)} rendah — berpotensi memantul (rebound/buy on weakness).',
+        'RSI ${rsi14.toStringAsFixed(1)} rendah — potensi rebound.',
       );
     } else if (rsi14 > 65 && rsi14 <= 72) {
       score += 8;
@@ -554,24 +659,24 @@ class YahooFinanceService {
     } else if (rsi14 > 72) {
       score -= 15;
       risks.add(
-        'RSI ${rsi14.toStringAsFixed(1)} sudah OVERBOUGHT — hindari kejar harga tinggi.',
+        'RSI ${rsi14.toStringAsFixed(1)} sudah OVERBOUGHT.',
       );
     }
 
-    if (changePct >= 1.0 && changePct <= 8.0) {
+    if (changePct >= 0.4 && changePct <= 8.0) {
       score += 15;
       reasons.add(
-        'Kenaikan harian terkontrol (+${changePct.toStringAsFixed(2)}%).',
+        'Perubahan candle TF $tfLabel positif (+${changePct.toStringAsFixed(2)}%).',
       );
     } else if (changePct > 8.0) {
       score += 8;
       risks.add(
-        'Sudah naik tinggi hari ini (+${changePct.toStringAsFixed(2)}%), hati-hati aksi profit taking.',
+        'Sudah naik tinggi (+${changePct.toStringAsFixed(2)}%), hati-hati profit taking.',
       );
     } else if (changePct <= -3.0) {
       score -= 10;
       risks.add(
-        'Tekanan jual harian cukup kuat (${changePct.toStringAsFixed(2)}%).',
+        'Tekanan jual cukup kuat (${changePct.toStringAsFixed(2)}%).',
       );
     }
 
@@ -579,19 +684,18 @@ class YahooFinanceService {
     final lowerWick = min(lastCandle.open, lastCandle.close) - lastCandle.low;
     if (lastCandle.isBullish && lastCandle.close > lastCandle.open) {
       score += 10;
-      reasons.add('Candle terakhir bullish (close lebih tinggi dari open).');
+      reasons.add('Candle terakhir bullish (close > open).');
     } else if (lowerWick > body * 1.5 && body >= 0) {
       score += 8;
-      reasons.add(
-          'Muncul ekor bawah panjang (indikasi perlawanan beli di bawah).');
+      reasons.add('Muncul ekor bawah panjang (minat beli di bawah).');
     }
 
     final upsidePct =
         high1m > price && price > 0 ? ((high1m - price) / price) * 100 : 0.0;
-    if (upsidePct >= 5.0) {
+    if (upsidePct >= 3.0) {
       score += 5;
       reasons.add(
-        'Jarak ke resistance 20H (Rp ${high1m.toStringAsFixed(0)}) masih sekitar +${upsidePct.toStringAsFixed(1)}%.',
+        'Jarak ke resistance 20 candle (Rp ${high1m.toStringAsFixed(0)}) masih +${upsidePct.toStringAsFixed(1)}%.',
       );
     }
 
@@ -691,10 +795,10 @@ class YahooFinanceService {
     double price,
     double sma20,
   ) {
-    if (volRatio >= 1.5 && changePct >= 2.0) return 'BREAKOUT';
+    if (volRatio >= 1.5 && changePct >= 0.8) return 'BREAKOUT';
     if (rsi14 <= 32.0) return 'OVERSOLD';
     if (rsi14 >= 72.0) return 'OVERBOUGHT';
-    if (changePct >= 2.5 && price >= sma20) return 'MOMENTUM';
+    if (changePct >= 1.2 && price >= sma20) return 'MOMENTUM';
     return 'NEUTRAL';
   }
 }
@@ -965,7 +1069,7 @@ class _ScannerHomePageState extends State<ScannerHomePage> {
     'OVERBOUGHT'
   ];
 
-  // Menyimpan ticker -> harga saat pertama kali disimpan ke Watchlist
+  ScanTimeframe _selectedTimeframe = ScanTimeframe.d1;
   final Map<String, double> _savedWatchlist = {};
   final Map<String, double> _lastSeenPrices = {};
   final Set<String> _expandedTickers = {};
@@ -1045,6 +1149,43 @@ class _ScannerHomePageState extends State<ScannerHomePage> {
     });
   }
 
+  Future<void> _sendSystemNotification(StockScanResult s, String header) async {
+    final p = s.plan;
+    final body =
+        'TF ${s.tfLabel} · Harga Rp ${s.price.toStringAsFixed(0)} (${s.changePct >= 0 ? '+' : ''}${s.changePct.toStringAsFixed(2)}%)\n'
+        'ENTRY: ${p.entryLow.toStringAsFixed(0)}–${p.entryHigh.toStringAsFixed(0)}\n'
+        'TP1: ${p.tp1.toStringAsFixed(0)} (+${p.reward1Pct.toStringAsFixed(1)}%) | TP2: ${p.tp2.toStringAsFixed(0)}\n'
+        'SL: ${p.sl.toStringAsFixed(0)} (-${p.riskPct.toStringAsFixed(1)}%) | R:R 1:${p.rrRatio.toStringAsFixed(1)}';
+    await NotificationHelper.showStockAlert(
+      id: s.ticker.hashCode & 0x7fffffff,
+      title: header,
+      body: body,
+    );
+  }
+
+  Future<void> _testNotification() async {
+    if (_results.isNotEmpty) {
+      final top = _results.first;
+      await _sendSystemNotification(
+        top,
+        '🚀 Contoh Notif: ${top.ticker} (${top.plan.aiAction})',
+      );
+    } else {
+      await NotificationHelper.showStockAlert(
+        id: 1,
+        title: '🚀 Tes Notifikasi IDX Scanner',
+        body: 'ENTRY: 9.700–9.900 | TP1: 10.250 | SL: 9.450 | R:R 1:1.7',
+      );
+    }
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(
+        content: Text('Notifikasi tes dikirim! Cek bagian atas layar HP Anda.'),
+        duration: Duration(seconds: 2),
+      ),
+    );
+  }
+
   @override
   void dispose() {
     _monitorTimer?.cancel();
@@ -1063,16 +1204,33 @@ class _ScannerHomePageState extends State<ScannerHomePage> {
     await _persistWatchlist();
     if (!mounted) return;
     final saved = _savedWatchlist.containsKey(stock.ticker);
+    if (saved) {
+      await _sendSystemNotification(
+        stock,
+        '⭐ ${stock.ticker} Disimpan ke Watchlist',
+      );
+    }
+    if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
         content: Text(
           saved
-              ? '⭐ ${stock.ticker} disimpan ke Watchlist (harga awal Rp ${stock.price.toStringAsFixed(0)}).'
+              ? '⭐ ${stock.ticker} disimpan ke Watchlist & notif aktif.'
               : '${stock.ticker} dihapus dari Watchlist.',
         ),
         duration: const Duration(seconds: 2),
       ),
     );
+  }
+
+  Future<void> _changeTimeframe(ScanTimeframe tf) async {
+    if (_selectedTimeframe == tf) return;
+    setState(() {
+      _selectedTimeframe = tf;
+      _results = [];
+    });
+    final all = {..._savedWatchlist.keys, ..._scanUniverse}.toList();
+    await _scanTickers(all, replaceAll: true);
   }
 
   Future<void> _scanTickers(
@@ -1082,6 +1240,7 @@ class _ScannerHomePageState extends State<ScannerHomePage> {
   }) async {
     if (tickers.isEmpty) return;
 
+    final tf = _selectedTimeframe;
     final currentRun = ++_scanRunId;
     if (!silentWatchlistCheck) {
       setState(() {
@@ -1101,8 +1260,10 @@ class _ScannerHomePageState extends State<ScannerHomePage> {
 
       final batch = tickers.sublist(i, min(i + 2, tickers.length));
       final outcomes = await Future.wait(
-        batch.map(
-            (t) async => MapEntry(t, await YahooFinanceService.fetchStock(t))),
+        batch.map((t) async => MapEntry(
+              t,
+              await YahooFinanceService.fetchStock(t, timeframe: tf),
+            )),
       );
 
       if (!mounted || currentRun != _scanRunId) return;
@@ -1110,7 +1271,6 @@ class _ScannerHomePageState extends State<ScannerHomePage> {
       for (final entry in outcomes) {
         final s = entry.value.stock;
         if (s != null) {
-          // Deteksi kenaikan harga saham Watchlist
           final prevSeen = _lastSeenPrices[s.ticker];
           if (_savedWatchlist.containsKey(s.ticker) &&
               prevSeen != null &&
@@ -1118,6 +1278,11 @@ class _ScannerHomePageState extends State<ScannerHomePage> {
             final pct = ((s.price - prevSeen) / prevSeen) * 100;
             risingAlerts.add(
                 '${s.ticker} naik ke Rp ${s.price.toStringAsFixed(0)} (+${pct.toStringAsFixed(2)}%)');
+            // Kirim notifikasi asli ke layar atas HP lengkap Entry/TP/SL
+            _sendSystemNotification(
+              s,
+              '🚀 ${s.ticker} NAIK +${pct.toStringAsFixed(2)}% (Rp ${s.price.toStringAsFixed(0)})',
+            );
           }
           _lastSeenPrices[s.ticker] = s.price;
           fetched.add(s);
@@ -1191,7 +1356,7 @@ class _ScannerHomePageState extends State<ScannerHomePage> {
         _results.where((s) => _savedWatchlist.containsKey(s.ticker)).toList();
 
     if (watchStocks.isEmpty) {
-      return 'Ketuk ⭐ di saham LAYAK BELI untuk menyimpannya ke Watchlist & pantau kenaikan harga di sini';
+      return 'Ketuk ⭐ di saham LAYAK BELI untuk menyimpannya ke Watchlist & terima notif Entry/TP/SL di layar atas HP';
     }
 
     final gainers = watchStocks.where((s) {
@@ -1201,13 +1366,9 @@ class _ScannerHomePageState extends State<ScannerHomePage> {
 
     final sourceList = gainers.isNotEmpty ? gainers : watchStocks;
     return sourceList.map((s) {
-      final base = _savedWatchlist[s.ticker] ?? s.price;
-      final diffFromSaved = base > 0 ? ((s.price - base) / base) * 100 : 0.0;
+      final p = s.plan;
       final arrow = s.changePct >= 0 ? '▲' : '▼';
-      final savedTag = diffFromSaved != 0
-          ? ' (dr simpan ${diffFromSaved >= 0 ? '+' : ''}${diffFromSaved.toStringAsFixed(1)}%)'
-          : '';
-      return '$arrow ${s.ticker} Rp ${s.price.toStringAsFixed(0)} (${s.changePct >= 0 ? '+' : ''}${s.changePct.toStringAsFixed(2)}%)$savedTag';
+      return '$arrow ${s.ticker} Rp ${s.price.toStringAsFixed(0)} (${s.changePct >= 0 ? '+' : ''}${s.changePct.toStringAsFixed(2)}%) · E:${p.entryLow.toStringAsFixed(0)} TP:${p.tp1.toStringAsFixed(0)} SL:${p.sl.toStringAsFixed(0)}';
     }).join('   ·   ');
   }
 
@@ -1444,7 +1605,7 @@ class _ScannerHomePageState extends State<ScannerHomePage> {
         children: [
           if (s.companyName.isNotEmpty && s.companyName != s.ticker) ...[
             Text(
-              s.companyName,
+              '${s.companyName} · TF ${s.tfLabel}',
               style: const TextStyle(
                 fontSize: 12,
                 color: Color(0xFFC9D1D9),
@@ -1545,8 +1706,9 @@ class _ScannerHomePageState extends State<ScannerHomePage> {
               _miniMetric(
                 'R:R',
                 '1 : ${p.rrRatio.toStringAsFixed(1)}',
-                valueColor:
-                    p.rrRatio >= 1.5 ? const Color(0xFF00C896) : const Color(0xFFF59E0B),
+                valueColor: p.rrRatio >= 1.5
+                    ? const Color(0xFF00C896)
+                    : const Color(0xFFF59E0B),
               ),
             ],
           ),
@@ -1569,7 +1731,7 @@ class _ScannerHomePageState extends State<ScannerHomePage> {
                   mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   children: [
                     Text(
-                      'Candle ${s.candles.length}H + Volume',
+                      'Candle ${s.tfLabel} (${s.candles.length} bar) + Volume',
                       style: const TextStyle(
                         fontSize: 10,
                         fontWeight: FontWeight.bold,
@@ -1701,7 +1863,7 @@ class _ScannerHomePageState extends State<ScannerHomePage> {
             children: [
               _miniMetric('Prev Close', 'Rp ${s.prevClose.toStringAsFixed(0)}'),
               _miniMetric('Volume', _formatNumber(s.volume)),
-              _miniMetric('Avg Vol 10D', _formatNumber(s.avgVolume10)),
+              _miniMetric('Avg Vol 10', _formatNumber(s.avgVolume10)),
               _miniMetric(
                 'Vol Ratio',
                 '${s.volumeRatio.toStringAsFixed(2)}x',
@@ -1725,7 +1887,7 @@ class _ScannerHomePageState extends State<ScannerHomePage> {
                     : const Color(0xFFFF5C5C),
               ),
               _miniMetric(
-                'Range 20H',
+                'Range 20',
                 '${s.low1m.toStringAsFixed(0)} - ${s.high1m.toStringAsFixed(0)}',
               ),
               if (s.high52w != null && s.low52w != null)
@@ -1830,7 +1992,7 @@ class _ScannerHomePageState extends State<ScannerHomePage> {
           const SizedBox(height: 16),
           Center(
             child: Text(
-              'Memindai $_scanDone/$_scanTotal saham dari Yahoo Finance...',
+              'Memindai TF ${_selectedTimeframe.displayLabel}: $_scanDone/$_scanTotal saham...',
               style: const TextStyle(color: Color(0xFF8B949E)),
             ),
           ),
@@ -1880,7 +2042,7 @@ class _ScannerHomePageState extends State<ScannerHomePage> {
             _selectedFilter == 'WATCHLIST'
                 ? 'Watchlist masih kosong.\nKetuk ikon bintang ⭐ pada saham LAYAK BELI untuk menyimpannya di sini.'
                 : _selectedFilter == 'LAYAK BELI'
-                    ? 'Belum ada saham yang memenuhi skor LAYAK BELI (≥ 60 & harga ≥ Rp 50).'
+                    ? 'Belum ada saham yang memenuhi skor LAYAK BELI di TF ${_selectedTimeframe.displayLabel}.'
                     : 'Tidak ada saham yang cocok dengan filter ini.',
             textAlign: TextAlign.center,
             style: const TextStyle(color: Color(0xFF8B949E)),
@@ -1904,8 +2066,10 @@ class _ScannerHomePageState extends State<ScannerHomePage> {
         title: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            const Text('IDX Scanner v1.5',
-                style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
+            Text(
+              'IDX Scanner v1.6 · ${_selectedTimeframe.displayLabel}',
+              style: const TextStyle(fontSize: 17, fontWeight: FontWeight.bold),
+            ),
             Text(
               _isLoading
                   ? 'Memindai $_scanDone/$_scanTotal emiten...'
@@ -1918,9 +2082,15 @@ class _ScannerHomePageState extends State<ScannerHomePage> {
         ),
         actions: [
           IconButton(
+            icon: const Icon(Icons.notification_add_outlined, size: 21),
+            tooltip: 'Tes Notifikasi Layar HP',
+            onPressed: _testNotification,
+          ),
+          IconButton(
             icon: Icon(
               _autoMonitor ? Icons.notifications_active : Icons.notifications_off,
               color: _autoMonitor ? const Color(0xFF00C896) : null,
+              size: 21,
             ),
             tooltip: _autoMonitor
                 ? 'Auto-Pantau Watchlist: AKTIF (60 dtk)'
@@ -1958,14 +2128,6 @@ class _ScannerHomePageState extends State<ScannerHomePage> {
               PopupMenuItem(value: 'rsi', child: Text('Urutkan: RSI Terendah')),
             ],
           ),
-          IconButton(
-            icon: const Icon(Icons.refresh),
-            onPressed: () {
-              final all = {..._savedWatchlist.keys, ..._scanUniverse}.toList();
-              _scanTickers(all, replaceAll: true);
-            },
-            tooltip: 'Scan Ulang',
-          ),
         ],
       ),
       floatingActionButton: FloatingActionButton.extended(
@@ -1975,7 +2137,6 @@ class _ScannerHomePageState extends State<ScannerHomePage> {
       ),
       body: Column(
         children: [
-          // Running notification ticker di bagian paling atas layar
           RunningTickerBar(
             text: _buildRunningTickerText(),
             accentColor: _savedWatchlist.isNotEmpty
@@ -1983,8 +2144,6 @@ class _ScannerHomePageState extends State<ScannerHomePage> {
                 : const Color(0xFFF59E0B),
             onTap: () => setState(() => _selectedFilter = 'WATCHLIST'),
           ),
-
-          // Notifikasi heads-up sementara saat ada saham Watchlist naik
           if (_topAlertMessage != null)
             Container(
               width: double.infinity,
@@ -2012,8 +2171,51 @@ class _ScannerHomePageState extends State<ScannerHomePage> {
               ),
             ),
 
+          // Bar Pilihan Time Frame: 5m, 15m, 30m, 60m, 4 Jam, Daily
+          Container(
+            height: 40,
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+            child: ListView.separated(
+              scrollDirection: Axis.horizontal,
+              itemCount: ScanTimeframe.values.length,
+              separatorBuilder: (_, __) => const SizedBox(width: 6),
+              itemBuilder: (_, idx) {
+                final tf = ScanTimeframe.values[idx];
+                final active = _selectedTimeframe == tf;
+                return GestureDetector(
+                  onTap: () => _changeTimeframe(tf),
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 12),
+                    alignment: Alignment.center,
+                    decoration: BoxDecoration(
+                      color: active
+                          ? const Color(0xFF38BDF8).withValues(alpha: 0.22)
+                          : const Color(0xFF161B22),
+                      borderRadius: BorderRadius.circular(8),
+                      border: Border.all(
+                        color: active
+                            ? const Color(0xFF38BDF8)
+                            : const Color(0xFF21262D),
+                      ),
+                    ),
+                    child: Text(
+                      tf.displayLabel,
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        fontWeight: active ? FontWeight.bold : FontWeight.w500,
+                        color: active
+                            ? const Color(0xFF38BDF8)
+                            : const Color(0xFF8B949E),
+                      ),
+                    ),
+                  ),
+                );
+              },
+            ),
+          ),
+
           Padding(
-            padding: const EdgeInsets.fromLTRB(12, 8, 12, 6),
+            padding: const EdgeInsets.fromLTRB(12, 4, 12, 6),
             child: TextField(
               onChanged: (val) => setState(() => _searchQuery = val),
               decoration: InputDecoration(
@@ -2172,7 +2374,7 @@ class _ScannerHomePageState extends State<ScannerHomePage> {
                                             ),
                                             const SizedBox(height: 6),
                                             Text(
-                                              'Vol: ${s.volumeRatio.toStringAsFixed(2)}x  ·  RSI: ${s.rsi14.toStringAsFixed(1)}  ·  TP1: ${s.plan.tp1.toStringAsFixed(0)}  ·  SL: ${s.plan.sl.toStringAsFixed(0)}',
+                                              'E: ${s.plan.entryLow.toStringAsFixed(0)}–${s.plan.entryHigh.toStringAsFixed(0)} · TP1: ${s.plan.tp1.toStringAsFixed(0)} · SL: ${s.plan.sl.toStringAsFixed(0)}',
                                               style: const TextStyle(
                                                 fontSize: 11.5,
                                                 color: Color(0xFF8B949E),
